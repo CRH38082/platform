@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ClassFlow 期末上机自查网页</title>
+<link rel="stylesheet" href="classflow-demo.css">
+</head>
+<body>
+<header><div class="hero"><div><h1>ClassFlow 课堂互动增强 · 自查网页</h1><p>华本源 2503408054 · A1 名单校验 / A2 同步可靠性 / A4 统计与导出</p></div><span class="pill">本地 Mock · 不写入线上生产数据</span></div></header>
+<main>
+  <section class="card">
+    <h2><span class="step">1</span>名单导入健壮性</h2>
+    <p class="hint">粘贴 CSV 或制表符文本。示例包含重复学号、非法学号与空专业，便于直接验证高亮和汇总。</p>
+    <label for="rosterInput">名单原始数据</label>
+    <textarea id="rosterInput" spellcheck="false">学号,姓名,专业,状态,备注
+2503408054,华本源,信息资源管理,正常,
+2503408054,华本源,信息资源管理,正常,重复行
+123,测试同学,信息管理,正常,非法长度
+2503408055,魏佳琪,,迟到,专业缺失
+2503408056,陆伊琳,信息资源管理,正常,</textarea>
+    <div class="toolbar"><button id="parseRoster">解析并校验</button><button class="secondary" id="resetRoster">恢复示例</button><a href="quiz.html" style="align-self:center;margin-left:auto;color:var(--blue)">打开课程 100 题自测 →</a></div>
+    <div id="rosterPreview" aria-live="polite"></div>
+  </section>
+
+  <div class="grid">
+    <section class="card">
+      <h2><span class="step">2</span>答题统计与防重复计数</h2>
+      <p class="hint">同一学生对同一题重复提交时，仅计最新一次有效答案；无效选项不计入。统计可导出 CSV。</p>
+      <label for="questionText">当前题目</label>
+      <input id="questionText" value="ClassFlow 过程化数据最适合采用哪种格式？" readonly>
+      <div class="toolbar"><button id="seedAnswers">生成样例答卷</button><button class="secondary" id="clearAnswers">清空答卷</button></div>
+      <div id="stats" aria-live="polite"></div>
+      <div class="toolbar"><button id="exportCsv" class="ghost">导出统计 CSV</button><span id="dupInfo" class="hint" style="align-self:center;margin:0"></span></div>
+    </section>
+
+    <section class="card">
+      <h2><span class="step">3</span>云端互动可靠性</h2>
+      <p class="hint">LiveSync 使用最大 ID 去重、单次轮询互斥、指数退避、连续失败降级与页面恢复可见补拉。</p>
+      <div id="syncStatus" class="status" role="status">同步未启动</div>
+      <div class="toolbar"><button id="startSync">启动同步</button><button class="secondary" id="stopSync">停止</button><button class="ghost" id="retrySync">立即重试</button></div>
+      <div class="toolbar"><button class="secondary" id="sendDanmaku">发送一条弹幕</button><button class="ghost" id="failOnce">模拟一次失败</button><button class="ghost" id="failThrice">连续失败 3 次</button></div>
+      <label for="syncLog">运行日志</label>
+      <div id="syncLog" class="log" aria-live="polite"></div>
+    </section>
+  </div>
+
+  <section class="card wide">
+    <h2><span class="step">4</span>提交前自查清单</h2>
+    <p class="hint">此清单用于课堂演示与个人复核；勾选状态仅保存在当前页面，不会上传。</p>
+    <div class="checks">
+      <label class="check"><input type="checkbox"> D1–D8 八份文档齐全且可打开</label>
+      <label class="check"><input type="checkbox"> 三项改进均在本页实测通过</label>
+      <label class="check"><input type="checkbox"> Node 语法检查与自动化测试通过</label>
+      <label class="check"><input type="checkbox"> 未写入线上云端生产数据</label>
+      <label class="check"><input type="checkbox"> AI 交互记录与人机分工真实完整</label>
+      <label class="check"><input type="checkbox"> 已完成课堂现场演示与验证</label>
+      <label class="check"><input type="checkbox"> GitHub 仓库地址已填入 Issue</label>
+      <label class="check"><input type="checkbox"> Issue 标题为 [期末上机] 2503408054-华本源</label>
+    </div>
+  </section>
+</main>
+<footer>ClassFlow v1.1 学习版 · 源代码：classflow.js / classflow-cloud.js · 测试：tests/</footer>
+<script src="classflow.js"></script>
+<script src="classflow-cloud.js"></script>
+<script>
+(function(){
+  "use strict";
+  var sampleRoster = document.getElementById("rosterInput").value;
+  var question = {id:"Q1", text:"ClassFlow 过程化数据最适合采用哪种格式？", options:[{key:"A",text:"JSON / CSV 等可读文本"},{key:"B",text:"仅图片截图"},{key:"C",text:"仅保存在内存"},{key:"D",text:"只能存为二进制"}], correctKey:"A"};
+  var answers = [];
+  var nextId = 100;
+  var danmakuCount = 0;
+  var logCount = 0;
+
+  var mockData = {
+    danmaku:[{id:1,text:"本地 Mock 课堂已连接",studentId:"demo"}],
+    questions:[question],
+    answers:[]
+  };
+  var failCount = 0;
+  var duplicateNextFetch = false;
+
+  var transport = {
+    request:function(method, body){
+      return new Promise(function(resolve,reject){
+        setTimeout(function(){
+          if(failCount>0){failCount-=1;reject(new Error("Mock network failure"));return;}
+          var result;
+          if(method==="sendDanmaku"){
+            var item={id:++nextId,text:body.text,studentId:body.studentId};mockData.danmaku.push(item);result=item;
+          }else if(method==="fetchDanmaku"){
+            var list=mockData.danmaku.filter(function(x){return x.id>body.afterId;});
+            if(duplicateNextFetch && list.length){list=list.concat([list[list.length-1]]);duplicateNextFetch=false;}
+            result={items:list};
+          }else if(method==="publishQuestion"){mockData.questions=[body.question];result=body.question;}
+          else if(method==="fetchQuestions"){result={items:mockData.questions};}
+          else if(method==="withdrawQuestion"){mockData.questions=[];result={ok:true};}
+          else if(method==="submitAnswer"){var a={id:++nextId,questionId:body.questionId,optionKey:body.optionKey,studentId:body.studentId,createdAt:new Date().toISOString()};mockData.answers.push(a);result=a;}
+          else if(method==="fetchAnswers"){result={items:mockData.answers};}
+          else if(method==="hideDanmaku"){result={ok:true};}
+          else {reject(new Error("Unknown method: "+method));return;}
+          resolve(result);
+        },100);
+      });
+    }
+  };
+
+  var cloud = new ClassFlowCloud.ClassFlowCloud(transport,"local-demo");
+  var sync = new ClassFlowCloud.LiveSync(cloud,{
+    intervalMs:2000,maxFailures:3,baseDelayMs:500,maxDelayMs:2000,
+    onData:function(items){
+      items.forEach(function(item){
+        if(item._channel==="danmaku") log("收到弹幕 #"+item.id+" "+item.text);
+        else if(item._channel==="answers"){log("收到答卷 #"+item.id);renderStats();}
+        else log("收到题目 #"+item.id);
+      });
+    },
+    onStatus:function(s){
+      var el=document.getElementById("syncStatus");
+      el.className="status "+s.state;
+      el.textContent=s.message+(s.failures?"（连续失败 "+s.failures+" 次）":"");
+      log("状态："+s.message);
+    }
+  });
+
+  function log(text){
+    logCount+=1;
+    var box=document.getElementById("syncLog");
+    box.textContent+=String(logCount).padStart(2,"0")+" | "+text+"\n";
+    box.scrollTop=box.scrollHeight;
+  }
+
+  function parseRoster(){
+    var result=ClassFlow.parseRosterText(document.getElementById("rosterInput").value,{existingIds:[]});
+    ClassFlow.renderRosterPreview(document.getElementById("rosterPreview"),result);
+    return result;
+  }
+
+  function renderStats(){
+    var stats=ClassFlow.computeStats([question],answers);
+    var s=stats[0];
+    var dup=ClassFlow.latestAnswers(answers).duplicateAttempts;
+    document.getElementById("dupInfo").textContent="检测到重复提交 "+dup+" 次（不重复计数）";
+    if(s.empty){
+      document.getElementById("stats").innerHTML='<div class="empty">暂无作答。点击“生成样例答卷”查看统计。</div>';
+      return;
+    }
+    var html='<div class="stat-grid"><div class="stat"><b>'+s.totalAnswers+'</b><span>有效作答人数</span></div><div class="stat"><b>'+s.correctRate+'%</b><span>正确率</span></div><div class="stat"><b>'+s.correctAnswers+'</b><span>答对人数</span></div></div>';
+    s.options.forEach(function(opt){
+      html+='<div class="option-row"><span>'+ClassFlow.escapeHtml(opt.key)+'</span><div class="bar"><i style="width:'+opt.percent+'%"></i></div><span>'+opt.count+' 人 / '+opt.percent+'%</span></div>';
+    });
+    document.getElementById("stats").innerHTML=html;
+  }
+
+  document.getElementById("parseRoster").addEventListener("click",parseRoster);
+  document.getElementById("resetRoster").addEventListener("click",function(){document.getElementById("rosterInput").value=sampleRoster;parseRoster();});
+  document.getElementById("seedAnswers").addEventListener("click",function(){
+    var now=Date.now();
+    answers=[
+      {id:++nextId,questionId:"Q1",studentId:"S1",optionKey:"A",createdAt:new Date(now+1).toISOString()},
+      {id:++nextId,questionId:"Q1",studentId:"S2",optionKey:"A",createdAt:new Date(now+2).toISOString()},
+      {id:++nextId,questionId:"Q1",studentId:"S3",optionKey:"B",createdAt:new Date(now+3).toISOString()},
+      {id:++nextId,questionId:"Q1",studentId:"S4",optionKey:"A",createdAt:new Date(now+4).toISOString()},
+      {id:++nextId,questionId:"Q1",studentId:"S5",optionKey:"D",createdAt:new Date(now+5).toISOString()},
+      {id:++nextId,questionId:"Q1",studentId:"S1",optionKey:"B",createdAt:new Date(now+6).toISOString()},
+      {id:++nextId,questionId:"Q1",studentId:"S6",optionKey:"Z",createdAt:new Date(now+7).toISOString()}
+    ];
+    renderStats();
+  });
+  document.getElementById("clearAnswers").addEventListener("click",function(){answers=[];renderStats();});
+  document.getElementById("exportCsv").addEventListener("click",function(){
+    var csv="\uFEFF"+ClassFlow.statsToCsv(ClassFlow.computeStats([question],answers));
+    var url=URL.createObjectURL(new Blob([csv],{type:"text/csv;charset=utf-8"}));
+    var a=document.createElement("a");a.href=url;a.download="classflow-stats.csv";a.click();setTimeout(function(){URL.revokeObjectURL(url);},1000);
+  });
+  document.getElementById("startSync").addEventListener("click",function(){sync.start();});
+  document.getElementById("stopSync").addEventListener("click",function(){sync.stop();});
+  document.getElementById("retrySync").addEventListener("click",function(){sync.retry();});
+  document.getElementById("sendDanmaku").addEventListener("click",function(){
+    danmakuCount+=1;cloud.sendDanmaku("演示弹幕 "+danmakuCount,"demo").then(function(item){log("发送成功，等待同步 #"+item.id);sync.pollNow();});
+  });
+  document.getElementById("failOnce").addEventListener("click",function(){failCount+=1;sync.pollNow();});
+  document.getElementById("failThrice").addEventListener("click",function(){
+    failCount=9; // three parallel requests per poll × three failed polls
+    sync.pollNow().then(function(){return sync.pollNow();}).then(function(){return sync.pollNow();});
+  });
+  document.addEventListener("visibilitychange",function(){log("页面可见性变化："+(document.hidden?"隐藏":"可见"));});
+  parseRoster();renderStats();
+})();
+</script>
+</body>
+</html>
